@@ -64,6 +64,7 @@ sys.excepthook = handle_exception
 LISTEN_IP = "0.0.0.0"
 LISTEN_PORT = 514
 MAX_ROWS = 10000
+ROW_HEIGHT = 26
 
 UI_FONT_NAME = "Segoe UI"
 UI_FONT_SIZE = 10
@@ -406,7 +407,7 @@ def ansi_to_html(text: str) -> str:
     html_text = RE_ANSI.sub(replace_match, text)
     if open_spans > 0:
         html_text += '</span>' * open_spans
-    html_text = html_text.replace('\n', '<br>')
+    html_text = html_text.replace('\n', ' ').replace('\r', '')
     return html_text
 
 
@@ -936,6 +937,11 @@ class LogTableModel(QAbstractTableModel):
                 return rec.raw_message
             return rec
 
+        elif role == Qt.ItemDataRole.ToolTipRole:
+            if col == 3:
+                return rec.raw_message
+            return None
+
         return None
 
     def append_batch(self, new_records: List[LogRecord]):
@@ -1047,7 +1053,7 @@ class LogLineDelegate(QStyledItemDelegate):
             body = (
                 f"<div style='color:{fg}; font-family:{msg_font}; "
                 f"font-size:{fs_msg}pt; margin:0; line-height: 1.3; "
-                f"white-space: pre-wrap; word-wrap: break-word;'>{text}</div>"
+                f"white-space: nowrap;'>{text}</div>"
             )
 
         doc = QTextDocument()
@@ -1063,21 +1069,15 @@ class LogLineDelegate(QStyledItemDelegate):
         doc.setDefaultFont(font)
 
         option = doc.defaultTextOption()
-        if col == 3:
-            option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        else:
-            option.setWrapMode(QTextOption.WrapMode.NoWrap)
+        option.setWrapMode(QTextOption.WrapMode.NoWrap)
         doc.setDefaultTextOption(option)
         return doc
 
-    @functools.lru_cache(maxsize=10000)
     def _get_doc_height(self, text: str, width: int) -> int:
-        doc = self._build_doc_internal(text, 3, False)
-        doc.setTextWidth(max(width - 2 * self.PAD_X, 1))
-        return int(doc.size().height()) + 2 * self.PAD_Y
+        return ROW_HEIGHT
 
     def clear_cache(self):
-        self._get_doc_height.cache_clear()
+        pass
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index):
         options = QStyleOptionViewItem(option)
@@ -1163,8 +1163,7 @@ class LogLineDelegate(QStyledItemDelegate):
         text = index.data(Qt.ItemDataRole.DisplayRole) or ""
 
         if col == 3:
-            h = self._get_doc_height(text, width)
-            return QSize(width, max(26, h))
+            return QSize(width, ROW_HEIGHT)
         else:
             font = QFont("Consolas", LOG_FONT_MONO_SIZE)
             fm = QFontMetrics(font)
@@ -1177,8 +1176,7 @@ class LogLineDelegate(QStyledItemDelegate):
                 extra = 10 if col == 0 else 16
                 w = fm.horizontalAdvance(text) + 2 * self.PAD_X + extra
 
-            h = fm.height() + 2 * self.PAD_Y
-            return QSize(int(w), max(26, h))
+            return QSize(int(w), ROW_HEIGHT)
 
 
 # =====================================================================
@@ -1360,7 +1358,9 @@ class CompactLogViewer(QMainWindow):
         self.table.setColumnWidth(2, 90)
 
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(26)
+        self.table.verticalHeader().setDefaultSectionSize(ROW_HEIGHT)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.table.setWordWrap(False)
         self.table.setMouseTracking(True)
         self.table.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.table.setShowGrid(False)
@@ -1570,46 +1570,14 @@ class CompactLogViewer(QMainWindow):
         return False, ""
 
     def _on_column_resized(self):
-        self._log_delegate.clear_cache()
-        self.update_rows_height()
+        pass
 
     def update_rows_height(self):
-        col3_width = max(self.table.columnWidth(3), 200)
-        approx_char_width = 8
-        max_single_line_chars = int(col3_width / approx_char_width)
-
-        viewport = self.table.viewport()
-        first_visible = self.table.rowAt(0)
-        last_visible = self.table.rowAt(viewport.height())
-        total_rows = self.proxy_model.rowCount()
-
-        if first_visible < 0:
-            first_visible = 0
-        if last_visible < 0 or last_visible >= total_rows:
-            last_visible = total_rows - 1
-
-        if total_rows == 0:
-            return
-
-        self.table.setUpdatesEnabled(False)
-        for r in range(first_visible, last_visible + 1):
-            source_idx = self.proxy_model.mapToSource(self.proxy_model.index(r, 3))
-            rec = self.table_model.get_record(source_idx.row())
-            if rec:
-                if len(rec.raw_message) < max_single_line_chars:
-                    h = 26
-                else:
-                    h = max(26, self._log_delegate._get_doc_height(rec.html_message, col3_width))
-                self.table.setRowHeight(r, h)
-        self.table.setUpdatesEnabled(True)
+        pass
 
     def on_log_batch(self, batch: List[LogRecord]):
         if self.btn_pause.isChecked():
             return
-
-        col3_width = max(self.table.columnWidth(3), 200)
-        approx_char_width = 8
-        max_single_line_chars = int(col3_width / approx_char_width)
 
         is_first_batch = (len(self.table_model.records) == 0)
         self.table_model.append_batch(batch)
@@ -1643,17 +1611,6 @@ class CompactLogViewer(QMainWindow):
                             title, f"{rec.component}: {rec.raw_message[:100]}",
                             QSystemTrayIcon.MessageIcon.Warning, 3000
                         )
-
-        # Dynamic row height for newly added multi-line rows
-        proxy_total = self.proxy_model.rowCount()
-        batch_len = len(batch)
-        from_proxy_row = max(0, proxy_total - batch_len)
-        for r in range(from_proxy_row, proxy_total):
-            source_idx = self.proxy_model.mapToSource(self.proxy_model.index(r, 3))
-            rec = self.table_model.get_record(source_idx.row())
-            if rec and len(rec.raw_message) >= max_single_line_chars:
-                h = max(26, self._log_delegate._get_doc_height(rec.html_message, col3_width))
-                self.table.setRowHeight(r, h)
 
         self.status_label.setText(f"● Logs: {self.table_model.rowCount()}")
         self.status_label.setStyleSheet("color: #4ec9b0; font-weight: bold;")
